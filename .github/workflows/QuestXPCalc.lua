@@ -1,603 +1,354 @@
-local dbDefaults = {
-    openOnStartup = false,
-    minimapAngle = 45,
+-- XPCalc: sums the XP reward of Delver's Call quests ready to turn in,
+-- applies the Turbulent Timeways XP buff, and shows how far that carries you.
+
+local ADDON_NAME = ...
+
+XPCalcDB = XPCalcDB or {}
+
+local ROW_HEIGHT = 20
+local MAX_ROWS = 20
+
+-- Only quests whose title contains this string are counted (case-insensitive).
+local TITLE_FILTER = "delver's call"
+
+-- XP required to go FROM each level TO the next (Midnight, 80-90).
+-- Blizzard can retune this in future patches; update here if numbers drift.
+local XP_TABLE = {
+	[80] = 403725, [81] = 423390, [82] = 443395, [83] = 463740,
+	[84] = 484430, [85] = 505455, [86] = 526825, [87] = 548535,
+	[88] = 570590, [89] = 592980,
 }
+local MAX_LEVEL = 90
 
-local XP_TABLE_80_TO_90 = {
-    [80] = 403725,
-    [81] = 423390,
-    [82] = 443395,
-    [83] = 463740,
-    [84] = 484430,
-    [85] = 505455,
-    [86] = 526825,
-    [87] = 548535,
-    [88] = 570590,
-    [89] = 592980,
-}
+-- Turbulent Timeways buffs (recurring event).
+--   Knowledge of Timeways: +5% XP per stack (up to 3 stacks)
+--   Mastery of Timeways:   +30% XP (4 stacks become this)
+local MASTERY_SPELL_ID = 1229050
+local KNOWLEDGE_NAME = "Knowledge of Timeways" -- matched by name (English client)
+local KNOWLEDGE_PER_STACK = 0.05
+local MASTERY_BONUS = 0.30
 
-local TARGET_TITLE = "delver's call"
-local SPELL_WINDS = 1214848
-local SPELL_SURGE = 1221184
-local ITEM_BOTTLE = 239142
-
-local WARBAND_MENTOR_ACHIEVEMENTS = {
-    { id = 42332, bonus = 25 },
-    { id = 42331, bonus = 20 },
-    { id = 42330, bonus = 15 },
-    { id = 42329, bonus = 10 },
-    { id = 42328, bonus = 5  },
-}
-
-local auraCache = {}
-
-local function HasAura(spellID)
-    if InCombatLockdown() then
-        return auraCache[spellID] or false
-    end
-
-    if C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
-        local success, aura = pcall(C_UnitAuras.GetPlayerAuraBySpellID, spellID)
-        if success and aura then
-            auraCache[spellID] = true
-            return true
-        end
-    end
-
-    auraCache[spellID] = false
-    return false
+local function GetXPToNextLevel(level)
+	if XP_TABLE[level] then
+		return XP_TABLE[level]
+	elseif level == UnitLevel("player") then
+		return UnitXPMax("player")
+	end
+	return nil
 end
 
-local function GetWarbandMentorBonus()
-    for _, tier in ipairs(WARBAND_MENTOR_ACHIEVEMENTS) do
-        local _, _, _, completed = GetAchievementInfo(tier.id)
-        if completed then
-            return tier.bonus
-        end
-    end
-    return 0
+----------------------------------------------------------------------
+-- Timeways buff detection
+----------------------------------------------------------------------
+
+local lastBonus, lastTimeLeft, lastBuffName = 0, nil, nil
+
+-- Returns bonus (e.g. 0.30), seconds remaining, and a display name.
+local function ScanTimewaysBuff()
+	local masteryName = C_Spell.GetSpellName(MASTERY_SPELL_ID) or "Mastery of Timeways"
+	local bonus, expires, name = 0, nil, nil
+
+	for i = 1, 40 do
+		local aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+		if not aura then break end
+
+		if aura.spellId == MASTERY_SPELL_ID or aura.name == masteryName then
+			bonus, expires, name = MASTERY_BONUS, aura.expirationTime, masteryName
+			break
+		elseif aura.name == KNOWLEDGE_NAME then
+			local stacks = math.max(aura.applications or 1, 1)
+			bonus = stacks * KNOWLEDGE_PER_STACK
+			expires = aura.expirationTime
+			name = string.format("%s x%d", KNOWLEDGE_NAME, stacks)
+		end
+	end
+
+	local timeLeft = expires and expires > 0 and (expires - GetTime()) or nil
+	return bonus, timeLeft, name
 end
 
-local function GetXPRequiredForLevel(level)
-    if level < 80 then
-        return UnitXPMax("player")
-    end
-    return XP_TABLE_80_TO_90[level] or 592980
+local function GetTimewaysBonus()
+	if XPCalcDB.timewaysOff then
+		return 0, nil, nil
+	end
+	-- pcall: aura data can be restricted in some combat situations; if the
+	-- scan fails, fall back to the last known value instead of erroring.
+	local ok, bonus, timeLeft, name = pcall(ScanTimewaysBuff)
+	if ok then
+		lastBonus, lastTimeLeft, lastBuffName = bonus, timeLeft, name
+	end
+	return lastBonus, lastTimeLeft, lastBuffName
 end
 
-local function GetWarModeBonusFraction()
-    if C_PvP and C_PvP.GetWarModeRewardBonus then
-        local bonus = C_PvP.GetWarModeRewardBonus()
-        if bonus and bonus > 0 then
-            return bonus / 100
-        end
-    end
-    return 0.10
+local function FormatDuration(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	return string.format("%dh %02dm", math.floor(seconds / 3600), math.floor((seconds % 3600) / 60))
 end
 
-local function IsWarModeActive()
-    if C_PvP and C_PvP.IsWarModeDesired then
-        return C_PvP.IsWarModeDesired()
-    end
+----------------------------------------------------------------------
+-- Calculator window
+----------------------------------------------------------------------
 
-    if HasAura(269083) or HasAura(282559) then
-        return true
-    end
-
-    return false
-end
-
-local function IsQuestReady(questID)
-    if C_QuestLog.IsComplete(questID) then
-        return true
-    end
-    if C_QuestLog.ReadyForTurnIn and C_QuestLog.ReadyForTurnIn(questID) then
-        return true
-    end
-    return false
-end
-
-local function CalculateDelversCallXP()
-    local hasWinds = HasAura(SPELL_WINDS)
-    local hasSurge = HasAura(SPELL_SURGE)
-    local warbandBonus = GetWarbandMentorBonus()
-    local warModeActive = IsWarModeActive()
-    local playerInSanctuary = IsResting()
-    local wmBonusFraction = GetWarModeBonusFraction()
-
-    local bottleCount = 0
-    if C_Item and C_Item.GetItemCount then
-        bottleCount = C_Item.GetItemCount(ITEM_BOTTLE) or 0
-    elseif GetItemCount then
-        bottleCount = GetItemCount(ITEM_BOTTLE) or 0
-    end
-
-    if InCombatLockdown() and auraCache["hasBottle"] ~= nil then
-        bottleCount = auraCache["hasBottle"] and 1 or 0
-    else
-        auraCache["hasBottle"] = (bottleCount > 0)
-    end
-    local hasBottleInBags = (bottleCount > 0)
-
-    local totalBonusFraction = 0
-    if warbandBonus > 0 then
-        totalBonusFraction = totalBonusFraction + (warbandBonus / 100)
-    end
-    if hasWinds then
-        totalBonusFraction = totalBonusFraction + 0.20
-    end
-    if hasSurge then
-        totalBonusFraction = totalBonusFraction + 0.10
-    end
-
-    local activeMultiplier = 1.00 + totalBonusFraction
-    if warModeActive and not playerInSanctuary then
-        activeMultiplier = activeMultiplier + wmBonusFraction
-    end
-
-    if activeMultiplier < 1.00 then
-        activeMultiplier = 1.00
-    end
-
-    local questList = {}
-    local numEntries = C_QuestLog.GetNumQuestLogEntries()
-
-    for i = 1, numEntries do
-        local info = C_QuestLog.GetInfo(i)
-        if info and not info.isHeader and not info.isHidden then
-            if string.find(info.title:lower(), TARGET_TITLE, 1, true) and IsQuestReady(info.questID) then
-                local rawXP = GetQuestLogRewardXP(info.questID) or 0
-                if rawXP > 0 then
-                    table.insert(questList, rawXP)
-                end
-            end
-        end
-    end
-
-    local matchCount = #questList
-    local totalXP = 0
-    local adjustedQuests = {}
-
-    for idx, rawXP in ipairs(questList) do
-        local finalXP = rawXP
-
-        if warModeActive then
-            local trueBaseXP = rawXP / activeMultiplier
-            local baseWMSlice = math.floor(trueBaseXP * wmBonusFraction + 0.5)
-
-            if matchCount == 10 then
-                if idx <= 4 then
-                    finalXP = playerInSanctuary and rawXP or (rawXP - baseWMSlice)
-                else
-                    finalXP = playerInSanctuary and (rawXP + baseWMSlice) or rawXP
-                end
-            else
-                finalXP = rawXP
-            end
-        end
-
-        totalXP = totalXP + finalXP
-        table.insert(adjustedQuests, finalXP)
-    end
-
-    local startLevel = UnitLevel("player")
-    local currentXP = UnitXP("player")
-    local simLevel = startLevel
-    local simXP = currentXP
-    local questsUsedToCap = 0
-    local hitCap = false
-
-    for _, questXP in ipairs(adjustedQuests) do
-        if simLevel >= 90 then
-            hitCap = true
-            break
-        end
-
-        simXP = simXP + questXP
-        questsUsedToCap = questsUsedToCap + 1
-
-        local xpToNext = GetXPRequiredForLevel(simLevel)
-        while simXP >= xpToNext and simLevel < 90 do
-            simXP = simXP - xpToNext
-            simLevel = simLevel + 1
-            xpToNext = GetXPRequiredForLevel(simLevel)
-            if simLevel >= 90 then
-                hitCap = true
-                break
-            end
-        end
-    end
-
-    local finalXPMax = (simLevel >= 90) and 0 or GetXPRequiredForLevel(simLevel)
-    local nextLevelPct = (finalXPMax > 0) and ((simXP / finalXPMax) * 100) or 100
-
-    local levelsGained = simLevel - startLevel
-    local maxPotentialDriftXP = (levelsGained * 1350 * activeMultiplier) + (matchCount * 2)
-    local driftPct = (finalXPMax > 0) and ((maxPotentialDriftXP / finalXPMax) * 100) or 0
-    if driftPct < 0.1 and matchCount > 0 then
-        driftPct = 0.1
-    end
-
-    return {
-        matchCount = matchCount,
-        questsUsedToCap = questsUsedToCap,
-        totalXP = totalXP,
-        startLevel = startLevel,
-        finalLevel = simLevel,
-        remainderXP = simXP,
-        maxLevelXP = finalXPMax,
-        percentIntoLevel = nextLevelPct,
-        driftPct = driftPct,
-        hitCap = hitCap,
-        warModeActive = warModeActive,
-        wmBonusPct = math.floor(wmBonusFraction * 100 + 0.5),
-        hasWinds = hasWinds,
-        hasSurge = hasSurge,
-        hasBottleInBags = hasBottleInBags,
-        warbandBonus = warbandBonus,
-    }
-end
-
-local function CreateSleekButton(parent, width, height, text)
-    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    btn:SetSize(width, height)
-    btn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    btn:SetBackdropColor(0.12, 0.16, 0.22, 0.9)
-    btn:SetBackdropBorderColor(0.25, 0.32, 0.40, 0.8)
-
-    local fontString = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    fontString:SetPoint("CENTER")
-    fontString:SetText(text)
-    btn.text = fontString
-
-    btn:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(0.18, 0.24, 0.32, 1.0)
-        self:SetBackdropBorderColor(0.4, 0.55, 0.7, 1.0)
-    end)
-    btn:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(0.12, 0.16, 0.22, 0.9)
-        self:SetBackdropBorderColor(0.25, 0.32, 0.40, 0.8)
-    end)
-
-    return btn
-end
-
-local frame = CreateFrame("Frame", "QuestXPCalcFrame", UIParent, "BackdropTemplate")
-frame:SetSize(340, 230)
+local frame = CreateFrame("Frame", "XPCalcFrame", UIParent, "BackdropTemplate")
+frame:SetSize(340, 120)
 frame:SetPoint("CENTER")
 frame:SetMovable(true)
 frame:EnableMouse(true)
 frame:RegisterForDrag("LeftButton")
 frame:SetScript("OnDragStart", frame.StartMoving)
 frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
-frame:SetClampedToScreen(true)
+frame:SetBackdrop({
+	bgFile = "Interface/Tooltips/UI-Tooltip-Background",
+	edgeFile = "Interface/Tooltips/UI-Tooltip-Border",
+	tile = true, tileSize = 16, edgeSize = 16,
+	insets = { left = 4, right = 4, top = 4, bottom = 4 },
+})
+frame:SetBackdropColor(0, 0, 0, 0.85)
 frame:Hide()
 
-frame:SetBackdrop({
-    bgFile = "Interface\\Buttons\\WHITE8x8",
-    edgeFile = "Interface\\Buttons\\WHITE8x8",
-    edgeSize = 1,
-    insets = { left = 1, right = 1, top = 1, bottom = 1 }
-})
-frame:SetBackdropColor(0.06, 0.08, 0.11, 0.95)
-frame:SetBackdropBorderColor(0.25, 0.32, 0.40, 0.8)
+local title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+title:SetPoint("TOP", 0, -10)
+title:SetText("Delver's Call XP Calc")
 
-local header = CreateFrame("Frame", nil, frame)
-header:SetPoint("TOPLEFT", 1, -1)
-header:SetPoint("TOPRIGHT", -1, -1)
-header:SetHeight(26)
+local buffText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+buffText:SetPoint("TOP", title, "BOTTOM", 0, -4)
 
-local headerBg = header:CreateTexture(nil, "BACKGROUND")
-headerBg:SetAllPoints()
-headerBg:SetColorTexture(0.12, 0.16, 0.22, 1.0)
+local closeButton = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+closeButton:SetPoint("TOPRIGHT", -2, -2)
 
-local titleText = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-titleText:SetPoint("LEFT", header, "LEFT", 10, 0)
-titleText:SetText("|cffffd100DELVER'S CALL|r XP TRACKER")
+local refreshButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+refreshButton:SetSize(80, 22)
+refreshButton:SetPoint("BOTTOMRIGHT", -10, 10)
+refreshButton:SetText("Refresh")
 
-local closeBtn = CreateSleekButton(header, 20, 20, "x")
-closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -4)
-closeBtn.text:SetFontObject("GameFontHighlightSmall")
-closeBtn.text:SetTextColor(0.8, 0.8, 0.8, 1)
-closeBtn:SetScript("OnClick", function() frame:Hide() end)
-closeBtn:HookScript("OnEnter", function(self) self.text:SetTextColor(1, 1, 1, 1) end)
-closeBtn:HookScript("OnLeave", function(self) self.text:SetTextColor(0.8, 0.8, 0.8, 1) end)
+local totalText = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+totalText:SetPoint("BOTTOMLEFT", 10, 12)
+totalText:SetWidth(240)
+totalText:SetJustifyH("LEFT")
 
-local infoBlock = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-infoBlock:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -34)
-infoBlock:SetJustifyH("LEFT")
-infoBlock:SetSpacing(3)
-infoBlock:SetWidth(308)
-
-local statusNotice = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-statusNotice:SetPoint("TOPLEFT", infoBlock, "BOTTOMLEFT", 0, -4)
-statusNotice:SetJustifyH("LEFT")
-statusNotice:SetSpacing(2)
-statusNotice:SetWidth(308)
-
-local barContainer = CreateFrame("Frame", nil, frame, "BackdropTemplate")
-barContainer:SetSize(308, 18)
-barContainer:SetPoint("TOPLEFT", statusNotice, "BOTTOMLEFT", 0, -8)
-barContainer:SetBackdrop({
-    edgeFile = "Interface\\Buttons\\WHITE8x8",
-    edgeSize = 1,
-})
-barContainer:SetBackdropBorderColor(0.2, 0.25, 0.3, 1)
-
-local statusBar = CreateFrame("StatusBar", nil, barContainer)
-statusBar:SetAllPoints()
-statusBar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
-statusBar:SetStatusBarColor(0.2, 0.7, 1.0)
-
-local barBg = statusBar:CreateTexture(nil, "BACKGROUND")
-barBg:SetAllPoints()
-barBg:SetColorTexture(0.04, 0.05, 0.07, 0.8)
-
-local barText = statusBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-barText:SetPoint("CENTER", statusBar, "CENTER")
-
-local startupCheckbox = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
-startupCheckbox:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 14, 10)
-startupCheckbox:SetSize(20, 20)
-local cbLabel = startupCheckbox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-cbLabel:SetPoint("LEFT", startupCheckbox, "RIGHT", 4, 1)
-cbLabel:SetText("Auto Open")
-
-startupCheckbox:SetScript("OnClick", function(self)
-    QuestXPCalcDB.openOnStartup = self:GetChecked()
-end)
-
-local refreshBtn = CreateSleekButton(frame, 70, 20, "Refresh")
-refreshBtn:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -16, 10)
-
-local function UpdateUI()
-    local data = CalculateDelversCallXP()
-
-    local projectedString
-    if data.finalLevel >= 90 then
-        projectedString = string.format("|cffff2525Level 90 (Cap at %d/%d quests)|r", data.questsUsedToCap, data.matchCount)
-    else
-        projectedString = string.format(
-            "|cff00ff00%d|r  (|cffffd100%.1f%%|r |cff888888±%.1f%%|r to |cff00ff00%d|r)",
-            data.finalLevel,
-            data.percentIntoLevel,
-            data.driftPct,
-            data.finalLevel + 1
-        )
-    end
-
-    local warningStr = ""
-    if data.hitCap then
-        warningStr = string.format("\n|cffff2020⚠ Warning: Hits Cap at %d of %d quests!|r", data.questsUsedToCap, data.matchCount)
-    end
-
-    infoBlock:SetText(string.format(
-        "Ready to Turn In:  |cffffffff%d quests|r\n" ..
-        "Combined XP:        |cffffd100%s XP|r\n\n" ..
-        "Current Level:      |cffffffff%d|r  (%s XP)\n" ..
-        "Projected Level:    %s%s",
-        data.matchCount,
-        BreakUpLargeNumbers(data.totalXP),
-        data.startLevel,
-        BreakUpLargeNumbers(UnitXP("player")),
-        projectedString,
-        warningStr
-    ))
-
-    local notices = {}
-    if data.warModeActive then
-        if data.matchCount == 10 then
-            table.insert(notices, string.format("|cff66ccff[WM Active]|r +%d%% Enlisted on 6 World quests; 4 City base.", data.wmBonusPct))
-        else
-            table.insert(notices, string.format("|cff66ccff[WM Active]|r +%d%% Enlisted applied to outdoor quests.", data.wmBonusPct))
-        end
-    end
-
-    if data.hasWinds then
-        table.insert(notices, "|cff00ff00[Winds Active]|r Winds of Mysterious Wisdom (+20%) applied.")
-    end
-
-    if data.hasSurge then
-        table.insert(notices, "|cff00ff00[Surge Active]|r Mysterious Wisdom (+10%) applied.")
-    elseif data.hasBottleInBags then
-        table.insert(notices, "|cffffaa00[Missing Buff]|r Use Bottle of Mysterious Wisdom for +10% XP!")
-    end
-
-    if data.warbandBonus > 0 then
-        table.insert(notices, string.format("|cff00ffcc[Warband Mentor]|r +%d%% Warband XP bonus active.", data.warbandBonus))
-    end
-
-    statusNotice:SetText(table.concat(notices, "\n"))
-
-    if data.finalLevel >= 90 then
-        statusBar:SetMinMaxValues(0, 1)
-        statusBar:SetValue(1)
-        barText:SetText(string.format("Level 90 Reached (Caps at %d/%d turn-ins)", data.questsUsedToCap, data.matchCount))
-        statusBar:SetStatusBarColor(0.85, 0.15, 0.15)
-    else
-        statusBar:SetMinMaxValues(0, data.maxLevelXP)
-        statusBar:SetValue(data.remainderXP)
-        barText:SetText(string.format("Projected: Lvl %d (%s / %s - %.1f%% ±%.1f%%)", 
-            data.finalLevel,
-            BreakUpLargeNumbers(data.remainderXP), 
-            BreakUpLargeNumbers(data.maxLevelXP), 
-            data.percentIntoLevel,
-            data.driftPct
-        ))
-        statusBar:SetStatusBarColor(0.18, 0.58, 0.95)
-    end
+local rows = {}
+local function GetRow(i)
+	local row = rows[i]
+	if not row then
+		row = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
+		row:SetSize(20, 20)
+		if i == 1 then
+			row:SetPoint("TOPLEFT", 12, -50)
+		else
+			row:SetPoint("TOPLEFT", rows[i - 1], "BOTTOMLEFT", 0, -2)
+		end
+		row.label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		row.label:SetPoint("LEFT", row, "RIGHT", 4, 0)
+		row.label:SetJustifyH("LEFT")
+		row.label:SetWidth(290)
+		rows[i] = row
+	end
+	return row
 end
 
-refreshBtn:SetScript("OnClick", UpdateUI)
+----------------------------------------------------------------------
+-- "Enough XP for level 90" banner
+----------------------------------------------------------------------
 
-local minimapBtn = CreateFrame("Button", "QuestXPCalcMinimapButton", Minimap)
-minimapBtn:SetSize(31, 31)
-minimapBtn:SetFrameStrata("MEDIUM")
-minimapBtn:SetFrameLevel(8)
-minimapBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-minimapBtn:RegisterForDrag("LeftButton")
-minimapBtn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+local banner = CreateFrame("Frame", "XPCalcBanner", UIParent)
+banner:SetSize(700, 80)
+banner:SetPoint("TOP", UIParent, "TOP", 0, -180)
+banner:Hide()
 
-local icon = minimapBtn:CreateTexture(nil, "BACKGROUND")
-icon:SetSize(18, 18)
-icon:SetPoint("CENTER", 0, 0)
-icon:SetTexture("Interface\\Icons\\inv_misc_coin_01")
+local bannerText = banner:CreateFontString(nil, "OVERLAY")
+bannerText:SetFont("Fonts\\FRIZQT__.TTF", 36, "OUTLINE")
+bannerText:SetPoint("CENTER")
+bannerText:SetTextColor(1, 0.82, 0)
+bannerText:SetText("You now have enough XP for Level 90!")
 
-local overlay = minimapBtn:CreateTexture(nil, "OVERLAY")
-overlay:SetSize(53, 53)
-overlay:SetPoint("TOPLEFT")
-overlay:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+local pulse = 0
+banner:SetScript("OnUpdate", function(_, elapsed)
+	pulse = pulse + elapsed
+	bannerText:SetScale(1 + 0.05 * math.sin(pulse * 3))
+end)
 
-local function UpdateMinimapPosition(angle)
-    local rad = math.rad(angle)
-    local radius = 80
-    minimapBtn:SetPoint("CENTER", Minimap, "CENTER", math.cos(rad) * radius, math.sin(rad) * radius)
+local wasReady = false -- sound only plays when it flips from false to true
+local function UpdateBanner(reachedMax)
+	if reachedMax and not wasReady then
+		banner:Show()
+		PlaySound(SOUNDKIT.READY_CHECK, "Master")
+	elseif not reachedMax then
+		banner:Hide()
+	end
+	wasReady = reachedMax
 end
 
-minimapBtn:SetScript("OnDragStart", function(self)
-    self.isDragging = true
-    self:SetScript("OnUpdate", function()
-        local mx, my = Minimap:GetCenter()
-        local cx, cy = GetCursorPosition()
-        local scale = Minimap:GetEffectiveScale()
-        cx, cy = cx / scale, cy / scale
-        local deg = math.deg(math.atan2(cy - my, cx - mx))
-        QuestXPCalcDB.minimapAngle = deg
-        UpdateMinimapPosition(deg)
-    end)
-end)
+----------------------------------------------------------------------
+-- Core logic
+----------------------------------------------------------------------
 
-minimapBtn:SetScript("OnDragStop", function(self)
-    self.isDragging = false
-    self:SetScript("OnUpdate", nil)
-end)
-
-minimapBtn:SetScript("OnClick", function(self, button)
-    if button == "LeftButton" then
-        if frame:IsShown() then
-            frame:Hide()
-        else
-            frame:Show()
-            UpdateUI()
-        end
-    elseif button == "RightButton" then
-        QuestXPCalcDB.openOnStartup = not QuestXPCalcDB.openOnStartup
-        startupCheckbox:SetChecked(QuestXPCalcDB.openOnStartup)
-        print("|cffffd100[QuestXPCalc]|r Open on startup: " .. (QuestXPCalcDB.openOnStartup and "|cff00ff00Enabled|r" or "|cffff2020Disabled|r"))
-    end
-end)
-
-minimapBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-    GameTooltip:AddLine("Delver's Call XP", 1, 0.82, 0)
-    GameTooltip:AddLine("Left-Click: Toggle Window", 1, 1, 1)
-    GameTooltip:AddLine("Right-Click: Toggle Startup Launch", 0.7, 0.7, 0.7)
-    GameTooltip:AddLine("Drag: Move Minimap Button", 0.7, 0.7, 0.7)
-    GameTooltip:Show()
-end)
-
-minimapBtn:SetScript("OnLeave", function()
-    GameTooltip:Hide()
-end)
-
-local hasWarnedForCap = false
-local dingedThisSession = false
-
-local function IsSuppressed()
-    return UnitLevel("player") >= 90 and not dingedThisSession
+local function GetTurnInQuests()
+	local list = {}
+	for i = 1, C_QuestLog.GetNumQuestLogEntries() do
+		local info = C_QuestLog.GetInfo(i)
+		if info and not info.isHeader then
+			local questID = info.questID
+			local title = info.title or ""
+			if questID and C_QuestLog.ReadyForTurnIn(questID)
+				and string.find(string.lower(title), TITLE_FILTER, 1, true) then
+				table.insert(list, {
+					questID = questID,
+					title = title,
+					xp = C_QuestLog.GetQuestLogRewardXP(questID) or 0,
+				})
+			end
+		end
+	end
+	return list
 end
 
-local eventWatcher = CreateFrame("Frame")
-eventWatcher:RegisterEvent("ADDON_LOADED")
-eventWatcher:RegisterEvent("PLAYER_LEVEL_UP")
-eventWatcher:RegisterEvent("QUEST_LOG_UPDATE")
-eventWatcher:RegisterEvent("QUEST_TURNED_IN")
-eventWatcher:RegisterEvent("PLAYER_XP_UPDATE")
-eventWatcher:RegisterEvent("PLAYER_FLAGS_CHANGED")
-eventWatcher:RegisterEvent("ACHIEVEMENT_EARNED")
-eventWatcher:RegisterEvent("UNIT_AURA")
-eventWatcher:RegisterEvent("BAG_UPDATE_DELAYED")
+-- Walks the real per-level curve. Returns display text and whether the
+-- total XP reaches level 90.
+local function FormatLevelProgress(totalXP)
+	local level = UnitLevel("player")
+	if level >= MAX_LEVEL then
+		return string.format("Already at max level (%d).", MAX_LEVEL), true
+	end
 
-eventWatcher:SetScript("OnEvent", function(self, event, arg1, ...)
-    if event == "UNIT_AURA" and arg1 ~= "player" then
-        return
-    end
+	local remaining = UnitXP("player") + totalXP
+	local levelsGained, workingLevel = 0, level
 
-    if event == "ADDON_LOADED" and arg1 == "QuestXPCalc" then
-        QuestXPCalcDB = QuestXPCalcDB or {}
-        for k, v in pairs(dbDefaults) do
-            if QuestXPCalcDB[k] == nil then
-                QuestXPCalcDB[k] = v
-            end
-        end
+	while workingLevel < MAX_LEVEL do
+		local xpNeeded = GetXPToNextLevel(workingLevel)
+		if not xpNeeded or xpNeeded <= 0 or remaining < xpNeeded then break end
+		remaining = remaining - xpNeeded
+		levelsGained = levelsGained + 1
+		workingLevel = workingLevel + 1
+	end
 
-        UpdateMinimapPosition(QuestXPCalcDB.minimapAngle)
-        startupCheckbox:SetChecked(QuestXPCalcDB.openOnStartup)
+	if workingLevel >= MAX_LEVEL then
+		return string.format("Reaches level %d, %d xp to spare.", MAX_LEVEL, remaining), true
+	end
 
-        if IsSuppressed() then
-            minimapBtn:Hide()
-            frame:Hide()
-            return
-        end
+	local xpNeeded = GetXPToNextLevel(workingLevel)
+	if not xpNeeded then
+		if levelsGained > 0 then
+			return string.format("+%d level(s) (now level %d).", levelsGained, workingLevel), false
+		end
+		return "Unable to calculate for this level range.", false
+	end
 
-        if QuestXPCalcDB.openOnStartup then
-            frame:Show()
-            UpdateUI()
-        end
-        return
-    end
-
-    if event == "PLAYER_LEVEL_UP" then
-        local newLevel = arg1
-        if newLevel >= 90 then
-            dingedThisSession = true
-            print("|cffffd100[QuestXPCalc]|r Level 90 reached! Tracker will stay active until your next logout.")
-        end
-    end
-
-    if IsSuppressed() then
-        if frame:IsShown() then frame:Hide() end
-        if minimapBtn:IsShown() then minimapBtn:Hide() end
-        return
-    end
-
-    if frame:IsShown() then
-        UpdateUI()
-    end
-
-    local data = CalculateDelversCallXP()
-    if data.hitCap then
-        if not hasWarnedForCap then
-            RaidNotice_AddMessage(RaidWarningFrame, "WARNING: Delver's Call quests will push you OVER Level 90!", ChatTypeInfo["RAID_WARNING"])
-            print(string.format("|cffff2020[QuestXPCalc]|r Caps at Level 90 after turning in %d of %d quests!", data.questsUsedToCap, data.matchCount))
-            PlaySound(SOUNDKIT.RAID_WARNING)
-            hasWarnedForCap = true
-        end
-    else
-        hasWarnedForCap = false
-    end
-end)
-
-local function ToggleAddonWindow()
-    if IsSuppressed() then
-        print("|cffffd100[QuestXPCalc]|r You are Level 90. Delver's Call XP tracking is disabled for this character.")
-        return
-    end
-
-    if frame:IsShown() then
-        frame:Hide()
-    else
-        frame:Show()
-        UpdateUI()
-    end
+	local percent = (remaining / xpNeeded) * 100
+	if levelsGained > 0 then
+		return string.format("+%d level(s) -> %.1f%% into level %d.",
+			levelsGained, percent, workingLevel + 1), false
+	end
+	return string.format("%.1f%% of the way to level %d.", percent, workingLevel + 1), false
 end
 
-SLASH_QUESTXPCALC1 = "/xpcalc"
-SlashCmdList["QUESTXPCALC"] = ToggleAddonWindow
+local function Refresh()
+	local quests = GetTurnInQuests()
+	local bonus, timeLeft, buffName = GetTimewaysBonus()
+	local multiplier = 1 + bonus
+	local totalXP = 0
 
-SLASH_DELVERSCALL1 = "/delverscall"
-SlashCmdList["DELVERSCALL"] = ToggleAddonWindow
+	-- Buff status line
+	if XPCalcDB.timewaysOff then
+		buffText:SetText("|cff888888Timeways bonus: disabled|r")
+	elseif bonus > 0 then
+		buffText:SetText(string.format("|cff33ff99%s: +%d%% xp%s|r",
+			buffName or "Timeways", math.floor(bonus * 100 + 0.5),
+			timeLeft and ("  (" .. FormatDuration(timeLeft) .. " left)") or ""))
+	else
+		buffText:SetText("|cff888888No Timeways buff active|r")
+	end
+
+	for i = 1, MAX_ROWS do
+		local row = GetRow(i)
+		local q = quests[i]
+		if q then
+			local boosted = math.floor(q.xp * multiplier)
+			row:Show()
+			row.label:Show()
+			row.questID = q.questID
+			if bonus > 0 then
+				row.label:SetText(string.format("%s  |cffffd200(%d |cff33ff99> %d|cffffd200 xp)|r",
+					q.title, q.xp, boosted))
+			else
+				row.label:SetText(string.format("%s  |cffffd200(%d xp)|r", q.title, q.xp))
+			end
+
+			local isExcluded = XPCalcDB.excluded[q.questID]
+			row:SetChecked(not isExcluded)
+			row:SetScript("OnClick", function(self)
+				XPCalcDB.excluded[q.questID] = (not self:GetChecked()) or nil
+				Refresh()
+			end)
+
+			if not isExcluded then
+				totalXP = totalXP + boosted
+			end
+		else
+			row:Hide()
+			row.label:Hide()
+		end
+	end
+
+	frame:SetHeight(math.max(90, 56 + math.min(#quests, MAX_ROWS) * ROW_HEIGHT + 44))
+
+	if #quests == 0 then
+		totalText:SetText("No Delver's Call quests ready to turn in.")
+		UpdateBanner(false)
+	else
+		local progressText, reachedMax = FormatLevelProgress(totalXP)
+		totalText:SetText(string.format("Total: %d xp - %s", totalXP, progressText))
+		UpdateBanner(reachedMax)
+	end
+end
+
+refreshButton:SetScript("OnClick", Refresh)
+
+----------------------------------------------------------------------
+-- Events / slash commands
+----------------------------------------------------------------------
+
+-- UNIT_AURA fires a lot; coalesce bursts into one refresh.
+local refreshQueued = false
+local function QueueRefresh()
+	if refreshQueued then return end
+	refreshQueued = true
+	C_Timer.After(0.25, function()
+		refreshQueued = false
+		Refresh()
+	end)
+end
+
+local eventFrame = CreateFrame("Frame")
+eventFrame:RegisterEvent("ADDON_LOADED")
+eventFrame:RegisterEvent("QUEST_LOG_UPDATE")
+eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+eventFrame:RegisterEvent("PLAYER_XP_UPDATE")
+eventFrame:RegisterUnitEvent("UNIT_AURA", "player")
+eventFrame:SetScript("OnEvent", function(_, event, arg1)
+	if event == "ADDON_LOADED" then
+		if arg1 == ADDON_NAME then
+			-- Saved variables are loaded by now, so set defaults here.
+			XPCalcDB.excluded = XPCalcDB.excluded or {}
+		end
+		return
+	end
+	-- Always refresh so the banner works even with the window closed.
+	QueueRefresh()
+end)
+
+SLASH_XPCALC1 = "/xpcalc"
+SlashCmdList["XPCALC"] = function(msg)
+	msg = strtrim(msg or ""):lower()
+	if msg == "timeways" then
+		-- Escape hatch: turn the Timeways multiplier off (or back on), e.g.
+		-- if the quest log's XP already includes the buff on your client.
+		XPCalcDB.timewaysOff = not XPCalcDB.timewaysOff or nil
+		print("XPCalc: Timeways bonus " .. (XPCalcDB.timewaysOff and "disabled." or "enabled."))
+		Refresh()
+	elseif frame:IsShown() then
+		frame:Hide()
+	else
+		frame:Show()
+		Refresh()
+	end
+end
